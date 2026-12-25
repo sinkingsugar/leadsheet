@@ -89,14 +89,15 @@ pub fn compress_jsonl(
 }
 
 /// Validate leadsheet text. Returns JSON mirroring `leadsheet check --json`:
-/// `{ok, bars, tracks, notes, bpm, meter}` or `{ok: false, diagnostics}`.
+/// `{ok, bars, tracks, notes, bpm, meter, warnings}` or `{ok: false, diagnostics}`.
 #[wasm_bindgen]
 pub fn check(text: &str) -> String {
-    match parse::parse(text) {
-        Ok(q) => {
+    match parse::check(text) {
+        Ok((q, warnings)) => {
             let notes: usize = q.tracks.iter().map(|t| t.notes.len()).sum();
             serde_json::json!({
                 "ok": true,
+                "warnings": warnings,
                 "bars": q.n_bars,
                 "tracks": q.tracks.len(),
                 "notes": notes,

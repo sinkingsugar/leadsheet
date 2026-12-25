@@ -91,18 +91,22 @@ pub fn diff(a: &Document, b: &Document) -> String {
         }
     }
 
-    // Patterns, by id.
+    // Patterns, by spelled identity (name or `P<n>`): a named pattern's
+    // internal id depends on what else the file defines.
+    let counterpart = |d: &'_ Document, p: &PatternDef| -> Option<usize> {
+        d.patterns.iter().position(|q| q.name == p.name && (p.name.is_some() || q.id == p.id))
+    };
     for pa in &a.patterns {
-        match b.pattern(pa.id) {
+        match counterpart(b, pa) {
             None => {
-                let _ = writeln!(out, "P{} removed", pa.id);
+                let _ = writeln!(out, "{} removed", pa.label());
             }
-            Some(pb) => diff_pattern(&mut out, pa, pb, flats, &a.instruments, &b.instruments),
+            Some(i) => diff_pattern(&mut out, a, b, pa, &b.patterns[i], flats),
         }
     }
     for pb in &b.patterns {
-        if a.pattern(pb.id).is_none() {
-            let _ = writeln!(out, "P{} added ({})", pb.id, kind(&pb.body));
+        if counterpart(a, pb).is_none() {
+            let _ = writeln!(out, "{} added ({})", pb.label(), kind(&pb.body));
         }
     }
 
@@ -120,8 +124,9 @@ pub fn diff(a: &Document, b: &Document) -> String {
                 // Field-wise, not derived PartialEq: comments are
                 // annotations, and a comment-only edit is not a
                 // semantic difference.
-                if x.label != y.label || x.stack != y.stack || x.reps != y.reps {
-                    let _ = writeln!(out, "row {row_no}: {} -> {}", row_text(x), row_text(y));
+                let (sx, sy) = (row_text(a, x), row_text(b, y));
+                if sx != sy {
+                    let _ = writeln!(out, "row {row_no}: {sx} -> {sy}");
                 }
             }
             (Some(TimelineItem::Direct(x)), Some(TimelineItem::Direct(y))) => {
@@ -137,7 +142,7 @@ pub fn diff(a: &Document, b: &Document) -> String {
                 if x.bar != y.bar
                     || x.base_vel != y.base_vel
                     || x.meter != y.meter
-                    || x.body != y.body
+                    || !same_body(a, &x.body, b, &y.body)
                 {
                     if x.bar == y.bar {
                         let _ = writeln!(out, "direct b{} changed", x.bar);
@@ -150,14 +155,14 @@ pub fn diff(a: &Document, b: &Document) -> String {
                 if matches!(y, TimelineItem::Row(_)) {
                     row_no += 1;
                 }
-                let _ =
-                    writeln!(out, "timeline item {}: {} -> {}", i + 1, item_text(x), item_text(y));
+                let (sx, sy) = (item_text(a, x), item_text(b, y));
+                let _ = writeln!(out, "timeline item {}: {sx} -> {sy}", i + 1);
             }
             (Some(x), None) => {
-                let _ = writeln!(out, "timeline item {} removed: {}", i + 1, item_text(x));
+                let _ = writeln!(out, "timeline item {} removed: {}", i + 1, item_text(a, x));
             }
             (None, Some(y)) => {
-                let _ = writeln!(out, "timeline item {} added: {}", i + 1, item_text(y));
+                let _ = writeln!(out, "timeline item {} added: {}", i + 1, item_text(b, y));
             }
             (None, None) => unreachable!(),
         }
@@ -165,9 +170,21 @@ pub fn diff(a: &Document, b: &Document) -> String {
     out
 }
 
-fn item_text(i: &TimelineItem) -> String {
+/// Body equality across documents: a drum variant base is compared by
+/// spelling, not by internal id.
+fn same_body(a: &Document, x: &PatternBody, b: &Document, y: &PatternBody) -> bool {
+    match (x, y) {
+        (PatternBody::Drums(x), PatternBody::Drums(y)) => {
+            x.variant_base.map(|i| a.label(i)) == y.variant_base.map(|i| b.label(i))
+                && x.lanes == y.lanes
+        }
+        _ => x == y,
+    }
+}
+
+fn item_text(d: &Document, i: &TimelineItem) -> String {
     match i {
-        TimelineItem::Row(r) => row_text(r),
+        TimelineItem::Row(r) => row_text(d, r),
         TimelineItem::Direct(d) => format!("direct b{}", d.bar),
     }
 }
@@ -190,44 +207,49 @@ fn kind(b: &PatternBody) -> &'static str {
     }
 }
 
-fn row_text(r: &Row) -> String {
+fn row_text(d: &Document, r: &Row) -> String {
     let stack = if r.stack.is_empty() {
         "z".to_string()
     } else {
-        r.stack.iter().map(|id| format!("P{id}")).collect::<Vec<_>>().join("+")
+        r.stack.iter().map(|id| d.label(*id)).collect::<Vec<_>>().join("+")
     };
     let label = r.label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
     if r.reps == 1 { format!("{label}[{stack}]") } else { format!("{label}[{stack}] x{}", r.reps) }
 }
 
+/// How a `~` base reference reads; `-` for none.
+fn base_text(d: &Document, base: Option<usize>) -> String {
+    base.map(|b| format!("~{}", d.label(b))).unwrap_or_else(|| "-".into())
+}
+
 fn diff_pattern(
     out: &mut String,
+    a: &Document,
+    b: &Document,
     pa: &PatternDef,
     pb: &PatternDef,
     flats: bool,
-    ia: &[Instrument],
-    ib: &[Instrument],
 ) {
+    let who = pa.label();
     // Referenced identity, not the bare index (A3).
-    let (ta, tb) = (inst_name(ia, pa.track), inst_name(ib, pb.track));
+    let (ta, tb) = (inst_name(&a.instruments, pa.track), inst_name(&b.instruments, pb.track));
     if ta != tb {
-        let _ = writeln!(out, "P{}: instrument {ta} -> {tb}", pa.id);
+        let _ = writeln!(out, "{who}: instrument {ta} -> {tb}");
     }
-    if pa.kin != pb.kin {
-        let show = |k: Option<usize>| k.map(|k| format!("~P{k}")).unwrap_or_else(|| "-".into());
-        let _ = writeln!(out, "P{}: kin {} -> {}", pa.id, show(pa.kin), show(pb.kin));
+    let (ka, kb) = (base_text(a, pa.kin), base_text(b, pb.kin));
+    if ka != kb {
+        let _ = writeln!(out, "{who}: kin {ka} -> {kb}");
     }
     if pa.meter != pb.meter {
         let show = |m: Option<(u32, u32)>| {
             m.map(|(n, d)| format!("{n}/{d}")).unwrap_or_else(|| "-".into())
         };
-        let _ = writeln!(out, "P{}: meter {} -> {}", pa.id, show(pa.meter), show(pb.meter));
+        let _ = writeln!(out, "{who}: meter {} -> {}", show(pa.meter), show(pb.meter));
     }
     if pa.base_vel != pb.base_vel {
         let _ = writeln!(
             out,
-            "P{}: dynamic {} -> {}",
-            pa.id,
+            "{who}: dynamic {} -> {}",
             notation::vel_to_dynamic(pa.base_vel).0,
             notation::vel_to_dynamic(pb.base_vel).0
         );
@@ -239,15 +261,13 @@ fn diff_pattern(
                     (Some(x), Some(y)) => {
                         let (sx, sy) = (spell_melodic_bar(x, flats), spell_melodic_bar(y, flats));
                         if sx != sy {
-                            let _ =
-                                writeln!(out, "P{} bar {}: | {} | -> | {} |", pa.id, i + 1, sx, sy);
+                            let _ = writeln!(out, "{who} bar {}: | {} | -> | {} |", i + 1, sx, sy);
                         }
                     }
                     (Some(x), None) => {
                         let _ = writeln!(
                             out,
-                            "P{} bar {} removed: | {} |",
-                            pa.id,
+                            "{who} bar {} removed: | {} |",
                             i + 1,
                             spell_melodic_bar(x, flats)
                         );
@@ -255,8 +275,7 @@ fn diff_pattern(
                     (None, Some(y)) => {
                         let _ = writeln!(
                             out,
-                            "P{} bar {} added: | {} |",
-                            pa.id,
+                            "{who} bar {} added: | {} |",
                             i + 1,
                             spell_melodic_bar(y, flats)
                         );
@@ -271,38 +290,34 @@ fn diff_pattern(
                 let sy = bb.get(i).map(|c| spell_chordal_bar(c, flats));
                 if sx != sy {
                     let show = |s: Option<String>| s.unwrap_or_else(|| "(none)".into());
-                    let _ = writeln!(
-                        out,
-                        "P{} bar {}: | {} | -> | {} |",
-                        pa.id,
-                        i + 1,
-                        show(sx),
-                        show(sy)
-                    );
+                    let _ =
+                        writeln!(out, "{who} bar {}: | {} | -> | {} |", i + 1, show(sx), show(sy));
                 }
             }
         }
-        (PatternBody::Drums(da), PatternBody::Drums(db)) => diff_drums(out, pa.id, da, db),
+        (PatternBody::Drums(da), PatternBody::Drums(db)) => {
+            let (va, vb) = (base_text(a, da.variant_base), base_text(b, db.variant_base));
+            if va != vb {
+                let _ = writeln!(out, "{who}: base {va} -> {vb}");
+            }
+            diff_lanes(out, &who, da, db);
+        }
         _ => {
-            let _ = writeln!(out, "P{}: {} -> {}", pa.id, kind(&pa.body), kind(&pb.body));
+            let _ = writeln!(out, "{who}: {} -> {}", kind(&pa.body), kind(&pb.body));
         }
     }
 }
 
-fn diff_drums(out: &mut String, id: usize, da: &DrumsBody, db: &DrumsBody) {
-    if da.variant_base != db.variant_base {
-        let show = |v: Option<usize>| v.map(|b| format!("~P{b}")).unwrap_or_else(|| "-".into());
-        let _ = writeln!(out, "P{id}: base {} -> {}", show(da.variant_base), show(db.variant_base));
-    }
+fn diff_lanes(out: &mut String, who: &str, da: &DrumsBody, db: &DrumsBody) {
     for (pitch, cells) in &da.lanes {
         match db.lanes.iter().find(|(p, _)| p == pitch) {
             None => {
-                let _ = writeln!(out, "P{id} lane {} removed", drums::lane_label(*pitch));
+                let _ = writeln!(out, "{who} lane {} removed", drums::lane_label(*pitch));
             }
             Some((_, other)) if other != cells => {
                 let _ = writeln!(
                     out,
-                    "P{id} lane {}: |{}| -> |{}|",
+                    "{who} lane {}: |{}| -> |{}|",
                     drums::lane_label(*pitch),
                     lane_text(cells),
                     lane_text(other)
@@ -315,7 +330,7 @@ fn diff_drums(out: &mut String, id: usize, da: &DrumsBody, db: &DrumsBody) {
         if !da.lanes.iter().any(|(p, _)| p == pitch) {
             let _ = writeln!(
                 out,
-                "P{id} lane {} added: |{}|",
+                "{who} lane {} added: |{}|",
                 drums::lane_label(*pitch),
                 lane_text(cells)
             );

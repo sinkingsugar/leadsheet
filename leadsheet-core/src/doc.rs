@@ -190,8 +190,15 @@ impl PatternBody {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatternDef {
-    /// The author-chosen `P<n>` id (compressor uses 1..=n).
+    /// Unique internal id; arrangement rows, `kin` and `variant_base`
+    /// refer to it. For a numbered pattern it is the author-chosen `P<n>`
+    /// (compressor uses 1..=n); for a named one the parser picks a free
+    /// number, which never appears in the text.
     pub id: usize,
+    /// Author-chosen name (`groove drums`), spelled instead of `P<n>` at
+    /// the definition and at every reference; `None` = numbered. Document
+    /// local, case-sensitive and unique; see [`pattern_name_problem`].
+    pub name: Option<String>,
     /// Index into [`Document::instruments`].
     pub track: usize,
     /// Base velocity from the `@dyn` mark.
@@ -210,13 +217,131 @@ pub struct PatternDef {
     pub comments: Vec<String>,
 }
 
+impl PatternDef {
+    /// How the text spells this pattern: its name, or `P<id>`.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) => name.clone(),
+            None => format!("P{}", self.id),
+        }
+    }
+}
+
+/// Why `s` cannot name a pattern, or `None` when it can. Names are ASCII
+/// letters, digits, `_` and `-`, starting with a letter; numeric labels
+/// (`P3`, `b12`, in either case) and structural words are reserved.
+pub fn pattern_name_problem(s: &str) -> Option<&'static str> {
+    if !valid_name(s) || !s.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Some("a name is ASCII letters, digits, `_` or `-`, starting with a letter");
+    }
+    if s.len() > 1
+        && s.starts_with(['P', 'p', 'b', 'B'])
+        && s[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some("it reads as a `P<n>` pattern or `b<n>` bar label");
+    }
+    if matches!(s, "z" | "song" | "instruments" | "arrangement" | "bind") {
+        return Some("it is a reserved word");
+    }
+    None
+}
+
+/// One use of a pattern, not a change to its definition or other uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Placement {
+    pub id: usize,
+    pub transpose: i8,
+    pub stretch: u8,
+}
+
+impl From<usize> for Placement {
+    fn from(id: usize) -> Self {
+        Self { id, transpose: 0, stretch: 1 }
+    }
+}
+
+impl Placement {
+    pub fn transformed(self) -> bool {
+        self.transpose != 0 || self.stretch != 1
+    }
+
+    pub(crate) fn length(self, p: &PatternDef) -> Result<u32, String> {
+        if !(1..=16).contains(&self.stretch) || self.transpose == i8::MIN {
+            return Err("expected transpose -127..127 and stretch 1..16".into());
+        }
+        p.body
+            .n_bars()
+            .checked_mul(self.stretch.into())
+            .ok_or_else(|| "pattern length overflow".into())
+    }
+
+    pub(crate) fn checked_length(self, p: &PatternDef) -> Result<u32, String> {
+        let len = self.length(p)?;
+        if !self.transformed() {
+            return Ok(len);
+        }
+        let PatternBody::Melodic(bars) = &p.body else {
+            return Err(
+                "transforms require melodic notation (use explicit pitches for chords)".into()
+            );
+        };
+        if !p.autos.is_empty() {
+            return Err("cannot transform automation".into());
+        }
+        for tok in bars.iter().flat_map(|b| b.voices.iter().flatten()) {
+            self.token(tok)?;
+        }
+        Ok(len)
+    }
+
+    // Operate on exact tick durations, before placement. A source bar now
+    // occupies `stretch` consecutive bars; sustained notes need no splitting.
+    fn token(self, tok: &Tok) -> Result<Tok, String> {
+        let pitch = |x: u8| {
+            let y = i16::from(x) + i16::from(self.transpose);
+            if (0..=127).contains(&y) {
+                Ok(y as u8)
+            } else {
+                Err(format!("pitch {y} outside MIDI 0..127"))
+            }
+        };
+        let scale = |d: MusicalTime| MusicalTime(d.0 * i64::from(self.stretch));
+        Ok(match *tok {
+            Tok::Rest { dur } => Tok::Rest { dur: scale(dur) },
+            Tok::Note { pitch: x, dur, tie: false, mark } => {
+                Tok::Note { pitch: pitch(x)?, dur: scale(dur), tie: false, mark }
+            }
+            Tok::Chord { ref pitches, dur, tie: false, mark } => Tok::Chord {
+                pitches: pitches.iter().copied().map(pitch).collect::<Result<_, _>>()?,
+                dur: scale(dur),
+                tie: false,
+                mark,
+            },
+            Tok::Tuplet { n, ref members, span, tie: false } => {
+                // fmt can group equal fractions. Scaling must agree with
+                // both their explicit durations and the boundary rule.
+                if self.stretch != 1 && span.ticks() % i64::from(n) != 0 {
+                    return Err("cannot stretch a tuplet with rounded member boundaries".into());
+                }
+                Tok::Tuplet {
+                    n,
+                    members: members.iter().map(|m| self.token(m)).collect::<Result<_, _>>()?,
+                    span: scale(span),
+                    tie: false,
+                }
+            }
+            _ => return Err("cannot transform ties".into()),
+        })
+    }
+}
+
 /// One arrangement row: a bar-stack repeated `reps` times.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     /// Section label as written (the compressor derives these; in the
     /// Document they're source content and survive `fmt`).
     pub label: Option<String>,
-    pub stack: Vec<usize>,
+    pub stack: Vec<Placement>,
     pub reps: u32,
     /// `//` comment lines written above this row.
     pub comments: Vec<String>,
@@ -283,6 +408,25 @@ pub struct Document {
 impl Document {
     pub fn pattern(&self, id: usize) -> Option<&PatternDef> {
         self.patterns.iter().find(|p| p.id == id)
+    }
+
+    /// The pattern called `name`.
+    pub fn pattern_named(&self, name: &str) -> Option<&PatternDef> {
+        self.patterns.iter().find(|p| p.name.as_deref() == Some(name))
+    }
+
+    /// The spelling of a reference to pattern `id` ([`PatternDef::label`];
+    /// `P<id>` when nothing has that id).
+    pub fn label(&self, reference: impl Into<Placement>) -> String {
+        let at = reference.into();
+        let mut s = label_in(&self.patterns, at.id);
+        if at.transpose != 0 {
+            s.push_str(&format!(":t{}", at.transpose));
+        }
+        if at.stretch != 1 {
+            s.push_str(&format!(":s{}", at.stretch));
+        }
+        s
     }
 
     pub fn rows(&self) -> impl Iterator<Item = &Row> {
@@ -395,55 +539,51 @@ impl Document {
             }
         }
         let mut ids = std::collections::HashSet::new();
+        let mut pattern_names = std::collections::HashSet::new();
         for (idx, p) in self.patterns.iter().enumerate() {
-            validate_comments(&p.comments, &format!("P{}", p.id))?;
+            let who = p.label();
+            validate_comments(&p.comments, &who)?;
             if !ids.insert(p.id) {
-                return Err(doc_err(format!("duplicate pattern P{}", p.id)));
+                return Err(doc_err(format!("duplicate pattern id {} ({who})", p.id)));
+            }
+            if let Some(name) = &p.name {
+                if let Some(why) = pattern_name_problem(name) {
+                    return Err(doc_err(format!("bad pattern name {name:?}: {why}")));
+                }
+                if !pattern_names.insert(name) {
+                    return Err(doc_err(format!("duplicate pattern name {name:?}")));
+                }
             }
             if p.track >= self.instruments.len() {
-                return Err(doc_err(format!("P{}: track {} out of range", p.id, p.track)));
+                return Err(doc_err(format!("{who}: track {} out of range", p.track)));
             }
             let is_drums = self.instruments[p.track].is_drums;
             if matches!(p.body, PatternBody::Drums(_)) != is_drums {
-                return Err(doc_err(format!("P{}: body kind does not match the instrument", p.id)));
+                return Err(doc_err(format!("{who}: body kind does not match the instrument")));
             }
-            validate_base_vel(p.base_vel, &format!("P{}", p.id))?;
+            validate_base_vel(p.base_vel, &who)?;
             if let Some(kin) = p.kin {
                 // Kinship is spelled on the pattern's name field; drums
                 // spell variant bases there instead, so a drums `kin`
                 // would be silently dropped by emission.
                 if is_drums {
                     return Err(doc_err(format!(
-                        "P{}: drum patterns carry their base in variant_base, not kin",
-                        p.id
+                        "{who}: drum patterns carry their base in variant_base, not kin"
                     )));
                 }
                 if !self.patterns[..idx].iter().any(|q| q.id == kin && q.track == p.track) {
                     return Err(doc_err(format!(
-                        "P{}: kin P{kin} is not an earlier pattern on the same instrument",
-                        p.id
+                        "{who}: kin {} is not an earlier pattern on the same instrument",
+                        self.label(kin)
                     )));
                 }
             }
             if let Some(m) = p.meter {
-                validate_meter(m, &format!("P{}", p.id))?;
+                validate_meter(m, &who)?;
             }
             let (pcpb, pbar) = body_geometry(&self.header, p.meter);
-            validate_body(
-                &p.body,
-                pcpb,
-                pbar,
-                &self.patterns[..idx],
-                p.track,
-                format!("P{}", p.id),
-            )?;
-            validate_autos(
-                &p.autos,
-                &self.binds,
-                p.track,
-                pcpb * p.body.n_bars(),
-                &format!("P{}", p.id),
-            )?;
+            validate_body(&p.body, pcpb, pbar, &self.patterns[..idx], p.track, who.clone())?;
+            validate_autos(&p.autos, &self.binds, p.track, pcpb * p.body.n_bars(), &who)?;
         }
         let mut total_bars = 0u64;
         for item in &self.timeline {
@@ -469,18 +609,22 @@ impl Document {
                     {
                         return Err(doc_err(format!("row label {l:?} would break emission")));
                     }
-                    let mut unit = 1u32;
-                    for id in &row.stack {
-                        let p = self
-                            .pattern(*id)
-                            .ok_or_else(|| doc_err(format!("unknown pattern P{id} in a row")))?;
-                        unit = unit.max(p.body.n_bars());
+                    let mut unit = 1;
+                    for &at in &row.stack {
+                        let p = self.pattern(at.id).ok_or_else(|| {
+                            doc_err(format!("unknown pattern P{} in a row", at.id))
+                        })?;
+                        let len = at
+                            .checked_length(p)
+                            .map_err(|why| doc_err(format!("{}: {why}", self.label(at))))?;
+                        unit = unit.max(len);
                     }
-                    for id in &row.stack {
-                        let len = self.pattern(*id).unwrap().body.n_bars();
+                    for &at in &row.stack {
+                        let len = at.length(self.pattern(at.id).unwrap()).map_err(doc_err)?;
                         if len != 1 && len != unit {
                             return Err(doc_err(format!(
-                                "P{id} is {len} bars but its row unit is {unit}"
+                                "{} is {len} bars but its row unit is {unit}",
+                                self.label(at)
                             )));
                         }
                     }
@@ -587,29 +731,39 @@ impl Document {
         for item in &self.timeline {
             match item {
                 TimelineItem::Row(row) => {
-                    let mut unit = 1u32;
-                    for id in &row.stack {
-                        let p = self.pattern(*id).ok_or_else(|| {
-                            doc_err(format!("unknown pattern P{id} in arrangement"))
-                        })?;
-                        unit = unit.max(p.body.n_bars());
-                    }
-                    for id in &row.stack {
-                        let len = self.pattern(*id).unwrap().body.n_bars();
-                        if len != 1 && len != unit {
-                            return Err(doc_err(format!(
-                                "P{id} is {len} bars but the row unit is {unit}"
-                            )));
-                        }
+                    let mut unit = 1;
+                    for &at in &row.stack {
+                        unit = unit.max(at.length(self.pattern(at.id).unwrap()).map_err(doc_err)?);
                     }
                     for _ in 0..row.reps {
                         for offset in 0..unit {
-                            for id in &row.stack {
-                                let p = self.pattern(*id).unwrap();
-                                // 1-bar patterns repeat over a longer unit.
-                                let bar_in_body = if p.body.n_bars() == 1 { 0 } else { offset };
+                            for &at in &row.stack {
+                                let p = self.pattern(at.id).unwrap();
+                                let scale = u32::from(at.stretch);
+                                // Place each stretched source bar just once, including
+                                // sustained notes crossing output bar lines.
+                                if offset % scale != 0 {
+                                    continue;
+                                }
+                                let bar_in_body =
+                                    if p.body.n_bars() == 1 { 0 } else { offset / scale };
                                 let lanes = pattern_lanes.get(&p.id);
                                 let (bar_start, blen, bcpb) = geometry(next_bar + offset);
+                                if at.transformed() {
+                                    let PatternBody::Melodic(bars) = &p.body else {
+                                        unreachable!("validated placement")
+                                    };
+                                    let end = starts[(next_bar + offset + scale) as usize];
+                                    for voice in &bars[bar_in_body as usize].voices {
+                                        let mut cursor = bar_start;
+                                        for tok in voice {
+                                            let tok = at.token(tok).map_err(doc_err)?;
+                                            b.place_tok(p.track, cursor, &tok, p.base_vel, end)?;
+                                            cursor += tok.dur();
+                                        }
+                                    }
+                                    continue;
+                                }
                                 b.apply_body(
                                     &p.body,
                                     lanes.map(Vec::as_slice),
@@ -669,6 +823,10 @@ impl Document {
             tracks: b.tracks,
         })
     }
+}
+
+fn label_in(patterns: &[PatternDef], id: usize) -> String {
+    patterns.iter().find(|p| p.id == id).map_or_else(|| format!("P{id}"), PatternDef::label)
 }
 
 /// The (cells, ticks) of one bar of a body under its effective meter.
@@ -807,25 +965,40 @@ fn build_bar_meters(
             }
         }
     }
+    // A tie from another placement (even a direct bar) could silently
+    // absorb a transposed attack or lose its continuation. Until context-
+    // aware tie analysis, prohibit mixing them on the same active track.
+    let mut transformed = std::collections::HashSet::new();
+    let mut played = std::collections::HashSet::new();
     let mut next = 0u64;
     for item in timeline {
         match item {
             TimelineItem::Row(row) => {
                 let mut unit = 1u32;
                 let mut row_meter: Option<((u32, u32), usize)> = None;
-                for id in &row.stack {
+                for &at in &row.stack {
+                    let id = &at.id;
                     let p = patterns
                         .iter()
                         .find(|p| p.id == *id)
                         .ok_or_else(|| doc_err(format!("unknown pattern P{id} in a row")))?;
-                    unit = unit.max(p.body.n_bars());
+                    unit = unit.max(at.length(p).map_err(doc_err)?);
+                    played.insert(p.id);
+                    if at.transformed() {
+                        transformed.insert(p.track);
+                    }
                     let m = p.meter.unwrap_or(hm);
                     if let Some((rm, rid)) = row_meter
                         && rm != m
                     {
                         return Err(doc_err(format!(
-                            "one bar-stack mixes meters: P{rid} is {}/{} but P{id} is {}/{}",
-                            rm.0, rm.1, m.0, m.1
+                            "one bar-stack mixes meters: {} is {}/{} but {} is {}/{}",
+                            label_in(patterns, rid),
+                            rm.0,
+                            rm.1,
+                            p.label(),
+                            m.0,
+                            m.1
                         )));
                     }
                     row_meter = Some((m, *id));
@@ -859,6 +1032,30 @@ fn build_bar_meters(
                 for k in 0..d.body.n_bars() as u64 {
                     claim(&mut map, d.bar as u64 - 1 + k, m)?;
                 }
+            }
+        }
+    }
+    if !transformed.is_empty() {
+        let conflicts = |track, body: &PatternBody| {
+            transformed.contains(&track)
+                && matches!(body, PatternBody::Melodic(bars) if bars.iter().flat_map(|b| b.voices.iter().flatten()).any(Tok::tie))
+        };
+        for p in patterns {
+            if played.contains(&p.id) && conflicts(p.track, &p.body) {
+                return Err(doc_err(format!(
+                    "{}: ties on a transformed track are unsupported",
+                    p.label()
+                )));
+            }
+        }
+        for item in timeline {
+            if let TimelineItem::Direct(d) = item
+                && conflicts(d.track, &d.body)
+            {
+                return Err(doc_err(format!(
+                    "b{}: ties on a transformed track are unsupported",
+                    d.bar
+                )));
             }
         }
     }
@@ -1252,8 +1449,9 @@ fn validate_body(
                 });
                 if !ok {
                     return Err(doc_err(format!(
-                        "{who}: variant base P{base} is not an earlier drum pattern on the same \
-                         instrument"
+                        "{who}: variant base {} is not an earlier drum pattern on the same \
+                         instrument",
+                        label_in(earlier, base)
                     )));
                 }
             }

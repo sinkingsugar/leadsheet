@@ -51,7 +51,7 @@ impl TempoMap {
     /// The single BPM if the file only ever states one tempo value.
     fn constant_bpm(&self) -> Option<f64> {
         let first = self.changes[0].1;
-        self.changes.iter().all(|&(_, us)| us == first).then(|| 60e6 / first as f64)
+        self.changes.iter().all(|&(_, us)| us == first).then_some(60e6 / first as f64)
     }
 }
 

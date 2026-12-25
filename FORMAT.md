@@ -276,6 +276,73 @@ strictly increase in position. At render, MIDI targets sample the eased
 curve at 1/64-note resolution onto the track's channel; an NRPN selects
 its parameter once, then streams 14-bit data.
 
+## Named patterns
+
+`check` warns about **unused patterns**, named or numbered. Each definition
+not referenced by a row or a `~` base (including on a direct bar) gets one
+`unused-pattern` diagnostic in source order. This counts written references,
+not reachability from playback. For example `bar9 bass | A,,16 |` defines a
+pattern; write `b9 bass | A,,16 |` to play it directly. Warnings go to stderr
+in text mode or the `warnings` array on JSON success (also wasm `check`);
+they do not change playback, `ok: true` or exit status 0.
+
+A pattern may carry a name instead of `P<n>`. The name goes wherever
+`P<n>` would: at the definition, in arrangement rows and after `~`.
+
+```
+song: demo  tempo: 96.00  meter: 4/4  key: Am  grid: 1/16
+instruments: bass:33 drums:kit
+
+walk bass | A,,4 A,,4 G,,4 E,,4 |
+groove drums
+  K |x... .... x.x. ....|
+  S |.... x... .... x...|
+fill drums ~groove
+  S |.... x... ..x. 2222|
+
+arrangement:
+  verse: [groove+walk] x3
+  [fill+walk]
+```
+
+- A name is ASCII letters, digits, `_` or `-`, starting with a letter.
+  Reserved: `P<n>` and `b<n>` in either case (`P3`, `p3`, `B3`), `z`,
+  `song`, `instruments`, `arrangement`, `bind`.
+- Names are case-sensitive, unique in the file (one namespace for all
+  instruments, separate from instrument names and row labels) and, like
+  numbers, defined above their first use.
+- Each pattern has one identity: a named pattern has no number, so `P1`
+  never refers to it. Numbered and named patterns mix freely.
+- A name changes nothing musically. `fmt` keeps names as written and
+  never invents or numbers them; `compress` emits `P<n>`. Renaming means
+  changing the definition and every reference — a missed one is an
+  `unknown-pattern` error.
+- Compilers older than named patterns reject files that use them.
+
+## Pattern transformations (provisional, opt-in)
+
+Suffixes on **one arrangement reference** change that use, not the
+pattern, its `~` relatives or the other entries in the stack.
+
+```
+song: arc  tempo: 107.00  meter: 4/4  grid: 1/16
+instruments: lead:74 bass:33
+rise lead | D4 z2 A2 F4 E4 |
+P2 bass | D,8 A,8 |
+arrangement:
+  [rise+P2]
+  [rise:t12+P2:t-12]
+  [rise:t12:s2+P2] x2
+```
+
+This plays six bars. The last row plays the equivalent of `lead | d8 z4 a4 | f8 e8 |` twice; the bass plays four times.
+
+- `:tN` shifts every pitch by N chromatic semitones, −127…127 excluding zero. Write `:t12`, not `:t+12` (`+` separates entries). No pitch may leave MIDI 0…127. Key, dynamics, marks, instrument and voicing stay intact.
+- `:sN` stretches by an integer 2…16. Multiply **all** local onsets, note lengths and rests in ticks, before render-time swing. Meter and tempo stay fixed. A B-bar pattern occupies B×N bars; a note crossing a bar line remains one note. No rounding, cropping or padding. For unchanged rhythm omit `:s`; no compression or fractional factors.
+- One of each at most, transpose first, no spaces. Same rules for names and numbers. Only arrangement entries, not `z`, definitions, `~` or direct bars. `xN` still repeats the whole row. Members must share a meter and have either one **output** bar or the same maximum output length. `[rise:s2+P2:s3]` is invalid. Existing meter claims, bar and tick limits apply after expansion. Direct bar numbers are absolute; they do not move.
+- Melodic notation only, including voices, explicit `[CEG]` and fractions. Tuplets transpose; stretching requires an exact division of span ticks by arity. No transformed drums, `*` chord symbols or patterns carrying automation. To avoid ambiguous continuations, no played ties anywhere on a transformed instrument (including direct bars). Use explicit notation for these cases.
+- `fmt` retains the reference, canonicalizing e.g. `:t012` to `:t12`; `diff` shows changed rows. No automatic upgrade or downgrade. Older readers cannot read suffixes; there is no checked legacy text export. For them, write out the notes and verify equivalence rather than stripping the suffixes.
+
 ## CLI
 
 ```

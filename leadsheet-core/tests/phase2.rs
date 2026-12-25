@@ -221,7 +221,7 @@ fn validate_rejects_host_built_mistakes() {
             _ => None,
         })
         .unwrap();
-    row.stack.push(99);
+    row.stack.push(99.into());
     assert!(d.validate().is_err());
 
     // Off-grid drum onset on a QSong.

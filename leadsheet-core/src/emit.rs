@@ -691,6 +691,7 @@ pub fn from_qsong(q: &QSong) -> Document {
             };
             PatternDef {
                 id: p.id,
+                name: None,
                 track: p.track,
                 base_vel: pattern_bodies[i].base(),
                 meter: Some(pattern_bodies[i].meter()).filter(|m| *m != q.meter),
@@ -708,7 +709,7 @@ pub fn from_qsong(q: &QSong) -> Document {
         .map(|(i, row)| {
             TimelineItem::Row(Row {
                 label: labels.get(&i).cloned(),
-                stack: row.stack.clone(),
+                stack: row.stack.iter().copied().map(Into::into).collect(),
                 reps: row.reps,
                 comments: Vec::new(),
             })
@@ -830,12 +831,12 @@ pub fn emit_document(d: &Document) -> String {
         let dynamic = dyn_suffix(p.base_vel);
         let meter = meter_suffix(p.meter.filter(|m| *m != d.header.meter));
         match p.kin {
-            Some(k) => format!("{name}{star}{dynamic}{meter} ~P{k}"),
+            Some(k) => format!("{name}{star}{dynamic}{meter} ~{}", d.label(k)),
             None => format!("{name}{star}{dynamic}{meter}"),
         }
     };
     if !d.patterns.is_empty() {
-        let id_w = d.patterns.iter().map(|p| p.id).max().unwrap_or(1).to_string().len();
+        let head_w = d.patterns.iter().map(|p| p.label().len()).max().unwrap_or(0);
         let name_w = d
             .patterns
             .iter()
@@ -845,16 +846,17 @@ pub fn emit_document(d: &Document) -> String {
             .unwrap_or(0);
         for p in &d.patterns {
             emit_comments(&mut out, &p.comments);
+            let head = p.label();
             match &p.body {
                 PatternBody::Drums(db) => match db.variant_base {
                     Some(base) => {
                         let _ = writeln!(
                             out,
-                            "P{:<id_w$} {}{}{} ~P{base}",
-                            p.id,
+                            "{head:<head_w$} {}{}{} ~{}",
                             d.instruments[p.track].name,
                             dyn_suffix(p.base_vel),
-                            meter_suffix(p.meter.filter(|m| *m != d.header.meter))
+                            meter_suffix(p.meter.filter(|m| *m != d.header.meter)),
+                            d.label(base)
                         );
                         if !db.lanes.is_empty() {
                             let _ = writeln!(out, "{}", render_lanes(&db.lanes));
@@ -863,8 +865,7 @@ pub fn emit_document(d: &Document) -> String {
                     None => {
                         let _ = writeln!(
                             out,
-                            "P{:<id_w$} {}{}{}",
-                            p.id,
+                            "{head:<head_w$} {}{}{}",
                             d.instruments[p.track].name,
                             dyn_suffix(p.base_vel),
                             meter_suffix(p.meter.filter(|m| *m != d.header.meter))
@@ -878,7 +879,7 @@ pub fn emit_document(d: &Document) -> String {
                         .map(|b| spell_melodic_bar(b, flats))
                         .collect::<Vec<_>>()
                         .join(" | ");
-                    let _ = writeln!(out, "P{:<id_w$} {:<name_w$} | {text} |", p.id, name_field(p));
+                    let _ = writeln!(out, "{head:<head_w$} {:<name_w$} | {text} |", name_field(p));
                 }
                 PatternBody::Chordal(bars) => {
                     let text = bars
@@ -886,7 +887,7 @@ pub fn emit_document(d: &Document) -> String {
                         .map(|b| spell_chordal_bar(b, flats))
                         .collect::<Vec<_>>()
                         .join(" | ");
-                    let _ = writeln!(out, "P{:<id_w$} {:<name_w$} | {text} |", p.id, name_field(p));
+                    let _ = writeln!(out, "{head:<head_w$} {:<name_w$} | {text} |", name_field(p));
                 }
             }
             emit_autos(&mut out, &p.autos);
@@ -912,7 +913,7 @@ pub fn emit_document(d: &Document) -> String {
                 let stack = if row.stack.is_empty() {
                     "z".to_string()
                 } else {
-                    row.stack.iter().map(|id| format!("P{id}")).collect::<Vec<_>>().join("+")
+                    row.stack.iter().map(|id| d.label(*id)).collect::<Vec<_>>().join("+")
                 };
                 let label = row.label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
                 match row.reps {
@@ -943,7 +944,8 @@ fn emit_direct(out: &mut String, d: &Document, di: &DirectItem, flats: bool) {
         PatternBody::Drums(db) => {
             match db.variant_base {
                 Some(base) => {
-                    let _ = writeln!(out, "b{} {name}{dynamic}{meter} ~P{base}", di.bar);
+                    let base = d.label(base);
+                    let _ = writeln!(out, "b{} {name}{dynamic}{meter} ~{base}", di.bar);
                 }
                 None => {
                     let _ = writeln!(out, "b{} {name}{dynamic}{meter}", di.bar);
