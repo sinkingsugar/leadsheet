@@ -50,6 +50,18 @@ fn unknown_lane_names_the_lanes() {
 }
 
 #[test]
+fn lane_cells_are_not_lane_labels() {
+    for label in ["O", "S", "K"] {
+        let text = format!("{HEAD}b1 drums\n  h |x... .... {label}... ....|\n");
+        let d = expect(&text, "bad-lane-char", 4, "lane label");
+        assert!(d.suggestion.unwrap().contains(&format!("`{label}`")));
+    }
+    let bad = format!("{HEAD}b1 drums\n  h |?... .... .... ....|\n");
+    expect(&bad, "bad-lane-char", 4, "(3:4xxx)");
+    parse::parse(&bad.replace("?...", "(3:4xxx)")).unwrap();
+}
+
+#[test]
 fn hold_across_barline() {
     let text = format!("{HEAD}b1 piano* | Dm7 . . . |\nb2 piano* | . z G7 . |\n");
     let d = expect(&text, "hold-across-bar", 4, "restate the chord");

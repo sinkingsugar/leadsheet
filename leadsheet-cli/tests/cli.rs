@@ -45,6 +45,24 @@ arrangement:
 ";
 
 #[test]
+fn check_warns_without_failing() {
+    let f = Tmp::new("unused.ls", b"song: cli tempo: 120.00 meter: 4/4 grid: 1/16\ninstruments: bass:33\nbar9 bass | A,,16 |\n P12 bass | C16 |\n");
+    let text = bin().arg("check").arg(&f.0).output().unwrap();
+    assert!(text.status.success());
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert_eq!(stderr.matches("[unused-pattern]").count(), 2);
+    assert!(stderr.contains("bar9") && stderr.contains("P12"));
+    let json = bin().args(["check", "--json"]).arg(&f.0).output().unwrap();
+    assert!(json.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["bars"], 0);
+    assert_eq!(v["warnings"][0]["code"], "unused-pattern");
+    assert_eq!(v["warnings"][0]["line"], 3);
+    assert_eq!(v["warnings"][1]["col"], 2);
+}
+
+#[test]
 fn check_accepts_valid_file() {
     let f = Tmp::new("ok.ls", VALID_LS.as_bytes());
     let out = bin().args(["check"]).arg(&f.0).output().unwrap();

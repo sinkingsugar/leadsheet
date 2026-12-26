@@ -274,21 +274,25 @@ fn main() -> Result<()> {
             let read = std::fs::read_to_string(&input);
             let outcome = read
                 .map_err(anyhow::Error::from)
-                .and_then(|text| leadsheet_core::parse::parse(&text).map_err(anyhow::Error::from));
+                .and_then(|text| leadsheet_core::parse::check(&text).map_err(anyhow::Error::from));
             match outcome {
-                Ok(q) => {
+                Ok((q, warnings)) => {
                     let notes: usize = q.tracks.iter().map(|t| t.notes.len()).sum();
                     if json {
                         println!(
                             "{}",
                             serde_json::json!({
                                 "ok": true,
+                                "warnings": warnings,
                                 "bars": q.n_bars,
                                 "tracks": q.tracks.len(),
                                 "notes": notes,
                             })
                         );
                     } else {
+                        for d in warnings {
+                            eprintln!("warning: {d}");
+                        }
                         println!(
                             "ok: {} bars, {} tracks, {notes} notes ({:.2} BPM, {}/{})",
                             q.n_bars,

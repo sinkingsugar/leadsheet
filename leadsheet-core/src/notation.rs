@@ -78,7 +78,7 @@ impl Tok {
         }
     }
 
-    fn tie(&self) -> bool {
+    pub(crate) fn tie(&self) -> bool {
         match self {
             Tok::Note { tie, .. } | Tok::Chord { tie, .. } | Tok::Tuplet { tie, .. } => *tie,
             Tok::Rest { .. } => false,

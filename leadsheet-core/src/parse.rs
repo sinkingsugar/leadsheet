@@ -9,6 +9,9 @@
 //!   1 beat, `.` holds, `z` rests; symbols render as canonical voicings.
 //! - Drums: a `P2 drums` line followed by indented lanes `K |x...x...|`.
 //!
+//! A pattern may carry a name instead of `P<n>` (`groove drums`), spelled
+//! the same way in rows and after `~`.
+//!
 //! Notes can also be placed directly with `b<n>` instead of `P<n>` +
 //! arrangement (handy when writing by hand). Arrangement rows may carry a
 //! label (`chorus: [P1+P2] x4`); labels are source content on the
@@ -29,6 +32,7 @@ use crate::chord;
 use crate::doc::{
     AutoLane, Bind, BindScope, ChordCol, DirectItem, Document, DrumsBody, Header, Instrument,
     Keyframe, LaneItem, MelodicBar, PatternBody, PatternDef, Row, TimelineItem,
+    pattern_name_problem,
 };
 use crate::drums::{
     self, LANE_ACCENT, LANE_D2, LANE_D3, LANE_D4, LANE_EMPTY, LANE_GHOST, LANE_HIT,
@@ -37,7 +41,7 @@ use crate::error::{Diagnostic, Error};
 use crate::grid::{Ease, ExternKind, MusicalTime, QSong, TICKS_PER_SIXTEENTH, Target};
 use crate::key::Key;
 use crate::notation;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Hard ceilings against pathological input — parse must stay panic-free
 /// with bounded time and memory on garbage. No real song gets anywhere
@@ -52,10 +56,12 @@ struct Raw {
     msg: String,
     hint: Option<String>,
     at: Option<String>,
+    /// `at` is a whole stack entry of an arrangement row.
+    in_row: bool,
 }
 
 fn raw(code: &'static str, msg: impl Into<String>) -> Raw {
-    Raw { code, msg: msg.into(), hint: None, at: None }
+    Raw { code, msg: msg.into(), hint: None, at: None, in_row: false }
 }
 
 impl Raw {
@@ -68,11 +74,41 @@ impl Raw {
         self.at = Some(t.into());
         self
     }
+
+    fn in_row(mut self) -> Self {
+        self.in_row = true;
+        self
+    }
+}
+
+/// Byte offset of the stack entry `t`, not of a label or a longer name
+/// that merely contains it.
+fn find_in_row(line: &str, t: &str) -> Option<usize> {
+    let open = line.find('[')?;
+    let edge = |c: Option<char>| c.is_none_or(|c| "[]+ \t".contains(c));
+    line.match_indices(t).map(|(i, _)| i).find(|&i| {
+        i > open && edge(line[..i].chars().next_back()) && edge(line[i + t.len()..].chars().next())
+    })
 }
 
 /// Locate `r.at` on the raw line and produce the final error.
 fn diag(lineno: usize, raw_line: &str, r: Raw) -> Error {
-    let col = r.at.as_deref().and_then(|t| raw_line.find(t)).map(|i| i + 1).unwrap_or(0);
+    // A heading may contain or even equal the offending instrument or base.
+    // Use the original spelling (including indentation and zero-padded IDs).
+    let col = match r.code {
+        "unknown-instrument" | "not-a-kit" => raw_line
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .map(|(_, rest)| raw_line.len() - rest.trim_start().len()),
+        "unknown-pattern" if !r.in_row => raw_line.find('~').map(|i| i + 1),
+        "bad-variant" if r.at.is_none() => raw_line.find('~').map(|i| i + 1),
+        _ => {
+            r.at.as_deref()
+                .and_then(|t| if r.in_row { find_in_row(raw_line, t) } else { raw_line.find(t) })
+        }
+    }
+    .map(|i| i + 1)
+    .unwrap_or(0);
     Error::Parse(Diagnostic { code: r.code, line: lineno, col, message: r.msg, suggestion: r.hint })
 }
 
@@ -228,16 +264,158 @@ fn parse_meter_token(tok: &str) -> Result<(u32, u32), Raw> {
     Ok((n, d))
 }
 
-fn parse_kin(tok: &str) -> Result<usize, Raw> {
-    tok.strip_prefix("~P").and_then(|n| n.parse().ok()).ok_or_else(|| {
-        raw("bad-variant", format!("expected ~P<n>, got {tok:?}"))
-            .hint("a variant marker names its base pattern: `P8 drums ~P3`")
+/// A pattern as the text spells it, at a definition or a reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PatRef {
+    Num(usize),
+    Name(String),
+}
+
+impl std::fmt::Display for PatRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PatRef::Num(id) => write!(f, "P{id}"),
+            PatRef::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+const NAME_HINT: &str = "pattern names are case-sensitive: letters, digits, `_` or `-`, starting \
+                         with a letter, e.g. `groove` (not `z`, `P3`, `b3` or a directive word)";
+
+/// `P<n>` or a pattern name.
+fn parse_pat_ref(tok: &str) -> Option<PatRef> {
+    if let Some(id) = tok.strip_prefix('P').and_then(|n| n.parse().ok()) {
+        return Some(PatRef::Num(id));
+    }
+    pattern_name_problem(tok).is_none().then(|| PatRef::Name(tok.to_string()))
+}
+
+fn parse_kin(tok: &str) -> Result<PatRef, Raw> {
+    tok.strip_prefix('~').and_then(parse_pat_ref).ok_or_else(|| {
+        raw("bad-variant", format!("expected ~P<n> or ~name, got {tok:?}"))
+            .hint("a variant marker names its base pattern: `P8 drums ~P3`, `fill drums ~groove`")
             .at(tok)
     })
 }
 
+/// The patterns defined so far, looked up the way the text spells them.
+/// A named pattern also has an internal id (`PatternDef::id`), which
+/// `P<n>` must never reach.
+#[derive(Default)]
+struct Symbols {
+    /// Internal id → index into `patterns`.
+    index: HashMap<usize, usize>,
+    /// Name → internal id.
+    names: HashMap<String, usize>,
+    /// Ids spelled `P<n>` anywhere in the file, which names must skip.
+    numbered: HashSet<usize>,
+    /// Last id handed to a named pattern.
+    last: usize,
+    lint: Option<PatternLint>,
+}
+
+#[derive(Default)]
+struct PatternLint {
+    used: HashSet<usize>,
+    locations: Vec<(usize, usize)>,
+}
+
+impl Symbols {
+    fn new(text: &str) -> Self {
+        let numbered = text
+            .lines()
+            .filter_map(|l| l.split_whitespace().next()?.strip_prefix('P')?.parse().ok())
+            .collect();
+        Symbols { numbered, ..Symbols::default() }
+    }
+
+    /// The internal id of a defined pattern.
+    fn get(&self, patterns: &[PatternDef], r: &PatRef) -> Option<usize> {
+        match r {
+            PatRef::Num(id) => {
+                self.index.get(id).filter(|i| patterns[**i].name.is_none()).map(|_| *id)
+            }
+            PatRef::Name(name) => self.names.get(name).copied(),
+        }
+    }
+
+    fn reference(&mut self, patterns: &[PatternDef], r: &PatRef) -> Option<usize> {
+        let id = self.get(patterns, r)?;
+        if let Some(lint) = &mut self.lint {
+            lint.used.insert(id);
+        }
+        Some(id)
+    }
+
+    fn pattern<'a>(&self, patterns: &'a [PatternDef], id: usize) -> &'a PatternDef {
+        &patterns[self.index[&id]]
+    }
+
+    /// Add a definition, giving a named one its id.
+    fn define(
+        &mut self,
+        patterns: &mut Vec<PatternDef>,
+        r: PatRef,
+        mut def: PatternDef,
+    ) -> Result<(), Raw> {
+        if self.get(patterns, &r).is_some() {
+            let hint = match r {
+                PatRef::Num(_) => "every P<n> must be unique — renumber this one",
+                PatRef::Name(_) => "every pattern name must be unique — rename this one",
+            };
+            return Err(raw("duplicate-pattern", format!("duplicate pattern {r}")).hint(hint));
+        }
+        match r {
+            PatRef::Num(id) => def.id = id,
+            PatRef::Name(name) => {
+                self.last += 1;
+                while self.numbered.contains(&self.last) {
+                    self.last += 1;
+                }
+                def.id = self.last;
+                self.names.insert(name.clone(), def.id);
+                def.name = Some(name);
+            }
+        }
+        self.index.insert(def.id, patterns.len());
+        patterns.push(def);
+        Ok(())
+    }
+
+    /// The diagnostic for a reference nothing defines.
+    fn unknown(&self, patterns: &[PatternDef], r: &PatRef, what: &str) -> Raw {
+        let close = match r {
+            PatRef::Name(name) => {
+                patterns.iter().find(|p| p.label().eq_ignore_ascii_case(name)).map(|p| p.label())
+            }
+            PatRef::Num(_) => None,
+        };
+        let hint = match close {
+            Some(close) => format!("names are case-sensitive: did you mean `{close}`?"),
+            None if patterns.is_empty() => "no patterns are defined yet".into(),
+            None => {
+                let mut numbered: Vec<usize> =
+                    patterns.iter().filter(|p| p.name.is_none()).map(|p| p.id).collect();
+                numbered.sort_unstable();
+                let known: Vec<String> = numbered
+                    .iter()
+                    .map(|i| format!("P{i}"))
+                    .chain(patterns.iter().filter_map(|p| p.name.clone()))
+                    .collect();
+                format!("defined patterns: {}", known.join(" "))
+            }
+        };
+        let hint = match r {
+            PatRef::Name(_) => format!("{hint} (a pattern is defined above its first use)"),
+            PatRef::Num(_) => hint,
+        };
+        raw("unknown-pattern", format!("unknown {what} {r}")).hint(hint).at(r.to_string())
+    }
+}
+
 /// (prefix-token, instrument, chordal?, base vel, meter, kin base, content).
-type MusicLine<'a> = (&'a str, &'a str, bool, u8, Option<(u32, u32)>, Option<usize>, &'a str);
+type MusicLine<'a> = (&'a str, &'a str, bool, u8, Option<(u32, u32)>, Option<PatRef>, &'a str);
 
 /// Split a `P1 bass | ... |` / `b3 piano*@mp | ... |` / `P9 piano 3/4 ~P7 | ... |`
 /// line into its [`MusicLine`] parts.
@@ -385,9 +563,16 @@ fn parse_lane_items(content: &str, cpb: u32) -> Result<Vec<LaneItem>, Raw> {
             }
             c if c.is_whitespace() => continue,
             c => {
-                return Err(raw("bad-lane-char", format!("bad lane char {c:?}")).hint(
+                let error = raw("bad-lane-char", format!("bad lane char {c:?}"));
+                if drums::lane_pitch(&c.to_string()).is_some() {
+                    return Err(error.hint(format!(
+                        "`{c}` is a lane label, not a cell. For that sound put `x` at this \
+                         position on the `{c}` lane; use `.` for silence or `o` for a ghost hit"
+                    )));
+                }
+                return Err(error.hint(
                     "lane cells are `.` empty, `x` hit, `X` accent, `o` ghost, `2`/`3`/`4` \
-                     sub-strokes, or a `(3xxx)4` tuplet group; spaces are cosmetic",
+                     sub-strokes, or a `(3:4xxx)` tuplet group; spaces are cosmetic",
                 ));
             }
         };
@@ -402,8 +587,43 @@ fn parse_lane_items(content: &str, cpb: u32) -> Result<Vec<LaneItem>, Raw> {
     Ok(items)
 }
 
-/// An arrangement row: `label: [P1+P2+z] x4` → (label, pattern ids, reps).
-fn parse_row(line: &str) -> Result<(Option<String>, Vec<usize>, u32), Raw> {
+struct RowRef<'a> {
+    text: &'a str,
+    pattern: PatRef,
+    transpose: i8,
+    stretch: u8,
+}
+
+fn row_ref(text: &str) -> Result<RowRef<'_>, Raw> {
+    let mut parts = text.split(':').peekable();
+    let pattern = parse_pat_ref(parts.next().unwrap()).ok_or_else(|| {
+        raw("bad-row", format!("bad pattern ref {text:?}"))
+            .hint("stack entries are P<n> or a pattern name (or z for silence)")
+            .at(text)
+            .in_row()
+    })?;
+    let bad = || {
+        raw("bad-transform", format!("bad transform in {text:?}"))
+        .hint("use :tN (nonzero semitones -127..127), :sN (stretch 2..16), or both in that order, e.g. P1:t-12:s2")
+        .at(text).in_row()
+    };
+    let mut transpose = 0;
+    let mut stretch = 1;
+    if let Some(n) = parts.next_if(|s| s.starts_with('t')) {
+        transpose =
+            n[1..].parse::<i8>().ok().filter(|&v| v != 0 && v != i8::MIN).ok_or_else(bad)?;
+    }
+    if let Some(n) = parts.next_if(|s| s.starts_with('s')) {
+        stretch = n[1..].parse::<u8>().ok().filter(|v| (2..=16).contains(v)).ok_or_else(bad)?;
+    }
+    if parts.next().is_some() {
+        return Err(bad());
+    }
+    Ok(RowRef { text, pattern, transpose, stretch })
+}
+
+/// An arrangement row: `label: [P1+groove+z] x4` → (label, pattern refs, reps).
+fn parse_row(line: &str) -> Result<(Option<String>, Vec<RowRef<'_>>, u32), Raw> {
     const ROW_SHAPE: &str = "arrangement rows look like `label: [P1+P2] x4` or `[z]`";
     let open = line
         .find('[')
@@ -424,12 +644,7 @@ fn parse_row(line: &str) -> Result<(Option<String>, Vec<usize>, u32), Raw> {
         if part == "z" || part.is_empty() {
             continue;
         }
-        let id: usize = part.strip_prefix('P').and_then(|n| n.parse().ok()).ok_or_else(|| {
-            raw("bad-row", format!("bad pattern ref {part:?}"))
-                .hint("stack entries are P<n> (or z for silence)")
-                .at(part)
-        })?;
-        ids.push(id);
+        ids.push(row_ref(part)?);
     }
     let mut after_toks = after.split_whitespace();
     let reps = match after_toks.next() {
@@ -454,7 +669,7 @@ fn parse_row(line: &str) -> Result<(Option<String>, Vec<usize>, u32), Raw> {
 
 /// Where a drum-lane block will land once complete.
 enum BlockTarget {
-    Pattern(usize),
+    Pattern(PatRef),
     Direct(u32), // bar number (1-based)
 }
 
@@ -468,7 +683,7 @@ struct DrumBlock {
     /// Meter override (`P5 drums 3/4`); the block's lanes parse in it.
     meter: Option<(u32, u32)>,
     /// Variant base: lanes not listed here are inherited from it.
-    variant_base: Option<usize>,
+    variant_base: Option<PatRef>,
     lanes: Vec<(u8, Vec<LaneItem>)>,
     /// Comments above the block opener, held until flush.
     comments: Vec<String>,
@@ -487,10 +702,10 @@ fn bar_cap(header: Option<&Header>) -> u32 {
         .unwrap_or(MAX_BARS)
 }
 
-/// `P<n>` / `b<n>` head token → block target, with bar-number limits.
+/// `P<n>` / name / `b<n>` head token → block target, with bar-number limits.
 fn parse_head(head: &str) -> Result<BlockTarget, Raw> {
-    if let Some(id) = head.strip_prefix('P').and_then(|n| n.parse().ok()) {
-        return Ok(BlockTarget::Pattern(id));
+    if let Some(r) = parse_pat_ref(head) {
+        return Ok(BlockTarget::Pattern(r));
     }
     if let Some(bar) = head.strip_prefix('b').and_then(|n| n.parse::<u32>().ok()) {
         if bar == 0 {
@@ -503,8 +718,9 @@ fn parse_head(head: &str) -> Result<BlockTarget, Raw> {
         }
         return Ok(BlockTarget::Direct(bar));
     }
-    Err(raw("bad-line", format!("expected P<n> or b<n>, got {head:?}"))
-        .hint("patterns start with P<n>, direct bars with b<n> (n >= 1)")
+    let why = pattern_name_problem(head).unwrap_or_default();
+    Err(raw("bad-line", format!("expected P<n>, b<n> or a pattern name, got {head:?}: {why}"))
+        .hint(format!("direct bars start with b<n> (n >= 1); {NAME_HINT}"))
         .at(head))
 }
 
@@ -812,12 +1028,25 @@ enum AutoDef {
 /// caught here with a line-accurate diagnostic; the returned Document
 /// resolves without error.
 pub fn parse_document(text: &str) -> Result<Document, Error> {
+    parse_inner(text, None)
+}
+
+/// Resolve as for `parse`, reporting unused definitions in source order.
+/// Count references during parsing: direct melodic kin isn't retained in the AST.
+pub fn check(text: &str) -> Result<(QSong, Vec<Diagnostic>), Error> {
+    let mut warnings = Vec::new();
+    let doc = parse_inner(text, Some(&mut warnings))?;
+    Ok((doc.resolve()?, warnings))
+}
+
+fn parse_inner(text: &str, warnings: Option<&mut Vec<Diagnostic>>) -> Result<Document, Error> {
     let mut header: Option<Header> = None;
     let mut instruments: Vec<Instrument> = Vec::new();
     let mut track_index: HashMap<String, usize> = HashMap::new();
     let mut binds: Vec<Bind> = Vec::new();
     let mut patterns: Vec<PatternDef> = Vec::new();
-    let mut pattern_index: HashMap<usize, usize> = HashMap::new(); // id → patterns idx
+    let mut symbols = Symbols::new(text);
+    symbols.lint = warnings.as_ref().map(|_| PatternLint::default());
     let mut timeline: Vec<TimelineItem> = Vec::new();
     let mut pending: Option<DrumBlock> = None;
     let mut last_def: Option<AutoDef> = None; // where the next @ lane attaches
@@ -828,18 +1057,6 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
     let mut header_comments: Vec<String> = Vec::new();
     let mut instruments_comments: Vec<String> = Vec::new();
 
-    let known_patterns = |pattern_index: &HashMap<usize, usize>| -> String {
-        let mut ids: Vec<usize> = pattern_index.keys().copied().collect();
-        ids.sort_unstable();
-        if ids.is_empty() {
-            "no patterns are defined yet".into()
-        } else {
-            format!(
-                "defined patterns: {}",
-                ids.iter().map(|i| format!("P{i}")).collect::<Vec<_>>().join(" ")
-            )
-        }
-    };
     let known_instruments = |instruments: &[Instrument]| -> String {
         if instruments.is_empty() {
             "no instruments are declared — add them to the `instruments:` header line".into()
@@ -856,41 +1073,39 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
     fn flush_block(
         block: DrumBlock,
         patterns: &mut Vec<PatternDef>,
-        pattern_index: &mut HashMap<usize, usize>,
+        symbols: &mut Symbols,
         timeline: &mut Vec<TimelineItem>,
         bar_cap: u32,
     ) -> Result<(), Raw> {
-        if let Some(base_id) = block.variant_base {
-            let base = pattern_index.get(&base_id).map(|i| &patterns[*i]).ok_or_else(|| {
-                raw("unknown-pattern", format!("unknown variant base P{base_id}"))
-                    .hint("the ~P base must be a drum pattern defined earlier in the file")
+        let mut variant_base = None;
+        if let Some(r) = &block.variant_base {
+            let base_id = symbols.reference(patterns, r).ok_or_else(|| {
+                let e = symbols.unknown(patterns, r, "variant base");
+                let known = e.hint.clone().unwrap_or_default();
+                e.hint(format!(
+                    "the ~ base must be a drum pattern defined earlier in the file; {known}"
+                ))
             })?;
+            let base = symbols.pattern(patterns, base_id);
             if base.track != block.track {
                 return Err(raw(
                     "bad-variant",
-                    format!("variant base P{base_id} is a different instrument"),
+                    format!("variant base {r} is a different instrument"),
                 )
                 .hint("a variant inherits lanes, so base and variant must share a kit"));
             }
             if !matches!(base.body, PatternBody::Drums(_)) {
-                return Err(raw(
-                    "bad-variant",
-                    format!("variant base P{base_id} is not a drum pattern"),
-                )
-                .hint("drum lane inheritance needs a drum-pattern base"));
+                return Err(raw("bad-variant", format!("variant base {r} is not a drum pattern"))
+                    .hint("drum lane inheritance needs a drum-pattern base"));
             }
+            variant_base = Some(base_id);
         }
-        let body =
-            PatternBody::Drums(DrumsBody { variant_base: block.variant_base, lanes: block.lanes });
+        let body = PatternBody::Drums(DrumsBody { variant_base, lanes: block.lanes });
         match block.target {
-            BlockTarget::Pattern(id) => {
-                if pattern_index.contains_key(&id) {
-                    return Err(raw("duplicate-pattern", format!("duplicate pattern P{id}"))
-                        .hint("every P<n> must be unique — renumber this one"));
-                }
-                pattern_index.insert(id, patterns.len());
-                patterns.push(PatternDef {
-                    id,
+            BlockTarget::Pattern(r) => {
+                let def = PatternDef {
+                    id: 0, // set by `define`, as is `name`
+                    name: None,
                     track: block.track,
                     base_vel: block.base_vel,
                     meter: block.meter,
@@ -898,7 +1113,8 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
                     body,
                     autos: Vec::new(),
                     comments: block.comments,
-                });
+                };
+                symbols.define(patterns, r, def)?;
             }
             BlockTarget::Direct(bar) => {
                 if bar > bar_cap {
@@ -973,11 +1189,11 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
             flush_block(
                 block,
                 &mut patterns,
-                &mut pattern_index,
+                &mut symbols,
                 &mut timeline,
                 bar_cap(header.as_ref()),
             )
-            .map_err(|r| diag(opened, "", r))?;
+            .map_err(|r| diag(opened, text.lines().nth(opened - 1).unwrap_or_default(), r))?;
             last_def = Some(if was_direct {
                 AutoDef::Direct(timeline.len() - 1)
             } else {
@@ -1046,30 +1262,38 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
         // Arrangement row?
         let before_pipe = line.split('|').next().unwrap_or(line);
         if before_pipe.contains('[') {
-            let (label, ids, reps) = parse_row(line).map_err(err)?;
+            let (label, refs, reps) = parse_row(line).map_err(err)?;
             // Row unit = the longest pattern; 1-bar patterns repeat per bar,
             // longer ones must all agree on the unit length.
+            let mut ids = Vec::with_capacity(refs.len());
             let mut unit = 1u32;
-            for id in &ids {
-                let p = pattern_index.get(id).map(|i| &patterns[*i]).ok_or_else(|| {
-                    err(raw("unknown-pattern", format!("unknown pattern P{id}"))
-                        .hint(known_patterns(&pattern_index))
-                        .at(format!("P{id}")))
+            let mut lengths = Vec::new();
+            for r in &refs {
+                let id = symbols.reference(&patterns, &r.pattern).ok_or_else(|| {
+                    err(symbols.unknown(&patterns, &r.pattern, "pattern").at(r.text).in_row())
                 })?;
-                unit = unit.max(p.body.n_bars());
+                let at = crate::doc::Placement { id, transpose: r.transpose, stretch: r.stretch };
+                let p = symbols.pattern(&patterns, id);
+                let len = at.checked_length(p).map_err(|why| {
+                    err(raw("bad-transform", format!("{}: {why}", r.text)).at(r.text).in_row())
+                })?;
+                unit = unit.max(len);
+                ids.push(at);
+                lengths.push(len);
             }
-            for id in &ids {
-                let len = patterns[pattern_index[id]].body.n_bars();
+            for (entry, len) in refs.iter().zip(lengths) {
+                let r = entry.text;
                 if len != 1 && len != unit {
                     return Err(err(raw(
                         "pattern-length",
-                        format!("P{id} is {len} bars but the row unit is {unit}"),
+                        format!("{r} is {len} bars but the row unit is {unit}"),
                     )
                     .hint(
                         "in one stack, multi-bar patterns must all be the same length; 1-bar \
                          patterns repeat each bar of the unit",
                     )
-                    .at(format!("P{id}"))));
+                    .at(r.to_string())
+                    .in_row()));
                 }
             }
             let cap = bar_cap(header.as_ref());
@@ -1110,8 +1334,8 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
             }
             if junk || inst.is_empty() {
                 return Err(err(raw("bad-line", format!("cannot parse {line:?}")).hint(
-                    "a drum block opens with `P<n> <kit-instrument>` or `b<n> <kit-instrument>`, \
-                     with its lanes on the following lines",
+                    "a drum block opens with `P<n> <kit-instrument>`, `<name> <kit-instrument>` \
+                     or `b<n> <kit-instrument>`, with its lanes on the following lines",
                 )));
             }
             let (inst, chordal, base_vel) = parse_inst_token(inst).map_err(err)?;
@@ -1132,6 +1356,11 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
                     .at(inst)));
             }
             let target = parse_head(head).map_err(err)?;
+            if matches!(target, BlockTarget::Pattern(_))
+                && let Some(lint) = &mut symbols.lint
+            {
+                lint.locations.push((lineno, raw_line.len() - raw_line.trim_start().len() + 1));
+            }
             // A redundant `4/4` under a 4/4 header normalizes away.
             let meter = meter.filter(|m| Some(*m) != header.as_ref().map(|h| h.meter));
             pending = Some(DrumBlock {
@@ -1160,18 +1389,21 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
                 .at(inst))
         })?;
         // Melodic/chordal kinship is informational; just sanity-check it.
-        if let Some(base_id) = kin {
-            let base = pattern_index.get(&base_id).map(|i| &patterns[*i]).ok_or_else(|| {
-                err(raw("unknown-pattern", format!("unknown variant base P{base_id}"))
-                    .hint(known_patterns(&pattern_index)))
-            })?;
-            if base.track != ti {
-                return Err(err(raw(
-                    "bad-variant",
-                    format!("variant base P{base_id} is a different instrument"),
-                )));
+        let kin = match &kin {
+            None => None,
+            Some(r) => {
+                let id = symbols
+                    .reference(&patterns, r)
+                    .ok_or_else(|| err(symbols.unknown(&patterns, r, "variant base")))?;
+                if symbols.pattern(&patterns, id).track != ti {
+                    return Err(err(raw(
+                        "bad-variant",
+                        format!("variant base {r} is a different instrument"),
+                    )));
+                }
+                Some(id)
             }
-        }
+        };
         let body = if chordal {
             let bars = content
                 .split('|')
@@ -1189,15 +1421,10 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
         };
         let line_comments = std::mem::take(&mut comments);
         match parse_head(head).map_err(err)? {
-            BlockTarget::Pattern(id) => {
-                if pattern_index.contains_key(&id) {
-                    return Err(err(raw("duplicate-pattern", format!("duplicate pattern P{id}"))
-                        .hint("every P<n> must be unique — renumber this one")
-                        .at(head)));
-                }
-                pattern_index.insert(id, patterns.len());
-                patterns.push(PatternDef {
-                    id,
+            BlockTarget::Pattern(r) => {
+                let def = PatternDef {
+                    id: 0, // set by `define`, as is `name`
+                    name: None,
                     track: ti,
                     base_vel,
                     meter,
@@ -1205,7 +1432,11 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
                     body,
                     autos: Vec::new(),
                     comments: line_comments,
-                });
+                };
+                symbols.define(&mut patterns, r, def).map_err(|e| err(e.at(head)))?;
+                if let Some(lint) = &mut symbols.lint {
+                    lint.locations.push((lineno, raw_line.len() - raw_line.trim_start().len() + 1));
+                }
                 last_def = Some(AutoDef::Pattern(patterns.len() - 1));
             }
             BlockTarget::Direct(bar) => {
@@ -1244,14 +1475,8 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
     })?;
     if let Some(block) = pending.take() {
         let opened = block.line;
-        flush_block(
-            block,
-            &mut patterns,
-            &mut pattern_index,
-            &mut timeline,
-            bar_cap(Some(&header)),
-        )
-        .map_err(|r| diag(opened, "", r))?;
+        flush_block(block, &mut patterns, &mut symbols, &mut timeline, bar_cap(Some(&header)))
+            .map_err(|r| diag(opened, text.lines().nth(opened - 1).unwrap_or_default(), r))?;
     }
     let doc = Document {
         header,
@@ -1268,6 +1493,23 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
     // shared with validate()/resolve(), so a parsed Document keeps the
     // "resolves without error" promise.
     crate::doc::check_bar_meters(&doc)?;
+    if let (Some(out), Some(lint)) = (warnings, symbols.lint) {
+        debug_assert_eq!(doc.patterns.len(), lint.locations.len());
+        for (pat, (line, col)) in doc.patterns.iter().zip(lint.locations) {
+            if !lint.used.contains(&pat.id) {
+                out.push(Diagnostic {
+                    code: "unused-pattern",
+                    line,
+                    col,
+                    message: format!("pattern {} is never referenced", pat.label()),
+                    suggestion: Some(
+                        "use it in an arrangement or as a ~ base; direct bars use b<n> (e.g. b9)"
+                            .into(),
+                    ),
+                });
+            }
+        }
+    }
     Ok(doc)
 }
 

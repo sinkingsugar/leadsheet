@@ -197,12 +197,17 @@ bake-offs run on them (process in [PLAN.md](PLAN.md)).
 The eval harness (`leadsheet eval`) ships five machine-checked tasks:
 transpose without rhythmic damage, isolated drum edit, extend the
 arrangement, reharmonize preserving the melody, and repair invalid
-source from diagnostics. Cross-model results will be published here —
-until then the compiler is proven and the cross-model claim is
-*designed for*, not *demonstrated*.
+source from diagnostics.
 
-<!-- Phase 4 results table lands here: model × task pass rates,
-     valid-source rate, zero-shot vs FORMAT.md-in-context. -->
+A first pilot with a stricter, exact-event oracle is written up in the
+**[benchmark report](bench/REPORT.md)**. In short: patching two small edits into
+a three-bar piece, DeepSeek Flash and GPT-6.1 Terra got `.ls` and a plain MIDI
+event list right every time, while other small models mostly failed. In
+full-file editing, a local 30B model went from 0/4 on `.ls` without format
+guidance to 4/4 with it. `.ls` source is more compact, but **no accuracy
+advantage over the event list has been shown**, and there is no comparison with
+ABC, Python or other music DSLs yet. The five-task suite above has not been run
+against a capable model.
 
 ## Scope
 

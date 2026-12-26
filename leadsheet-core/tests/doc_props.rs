@@ -508,6 +508,9 @@ fn build_document(
             );
             patterns.push(PatternDef {
                 id: *id,
+                // Some patterns are named: rows, kin and variant bases
+                // must then spell the name.
+                name: (*vel_pick % 3 == 0).then(|| format!("m-{id}")),
                 track,
                 base_vel: BUCKETS[*vel_pick as usize % BUCKETS.len()],
                 meter: alt_meter,
@@ -541,7 +544,7 @@ fn build_document(
                 });
                 timeline.push(TimelineItem::Row(Row {
                     label,
-                    stack,
+                    stack: stack.into_iter().map(Into::into).collect(),
                     reps: 1 + (reps % 3) as u32,
                     comments: gen_comments(reps as u64 ^ 0x51),
                 }));
