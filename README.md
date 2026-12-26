@@ -100,8 +100,11 @@ a model's context next to a song.
 ## Quickstart
 
 **No install:** the [playground](https://sinkingsugar.github.io/leadsheet/)
-runs the compiler as WASM in your browser. Drop a `.mid`, edit the text,
-hear it with a GM soundfont, with diagnostics in the editor.
+runs the compiler as WASM in your browser. Edit the source with diagnostics in
+the editor, and hear it with a GM soundfont alongside its arrangement, piano
+roll and mixer. Drop a `.mid` to bring one in, share a sheet as a link (it
+travels in the URL fragment), or copy the authoring instructions for a model.
+Your draft is saved in the browser.
 
 **CLI** (Rust, installed as above):
 

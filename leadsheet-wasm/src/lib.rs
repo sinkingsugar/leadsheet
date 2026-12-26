@@ -4,7 +4,8 @@
 //! shapes mirror `leadsheet check --json` so the CLI and the browser speak
 //! the same diagnostics dialect.
 
-use leadsheet_core::{emit, grid, ingest, metrics, parse, render as render_midi};
+use leadsheet_core::doc::TimelineItem;
+use leadsheet_core::{drums, emit, gm, grid, ingest, metrics, parse, render as render_midi};
 use wasm_bindgen::prelude::*;
 
 fn quantize_options(
@@ -108,6 +109,124 @@ pub fn check(text: &str) -> String {
         }
         Err(e) => error_json(&e),
     }
+}
+
+/// Everything the playground draws, from one compile. JSON:
+/// `{ok, warnings, bars, bpm, meter, ticksPerBeat, barTicks, tracks, items,
+/// noteCount}` or `{ok: false, diagnostics}`. `barTicks` holds each bar's
+/// start plus the song's end; a note is `[pitch, onset, dur, vel, item,
+/// line, strokes, strokeMask]` with `line` the source line that wrote it.
+#[wasm_bindgen]
+pub fn analyze(text: &str) -> String {
+    let compiled = parse::parse_traced(text).and_then(|(document, warnings, lines)| {
+        let (song, trace) = document.resolve_traced()?;
+        Ok((document, warnings, lines, song, trace))
+    });
+    let (document, warnings, lines, song, trace) = match compiled {
+        Ok(c) => c,
+        Err(e) => return error_json(&e),
+    };
+    let bar_ticks: Vec<i64> = song.bar_starts().iter().map(|t| t.ticks()).collect();
+
+    let tracks: Vec<_> = song
+        .tracks
+        .iter()
+        .zip(render_midi::channels(&song))
+        .zip(&trace.notes)
+        .map(|((track, channel), sources)| {
+            let notes: Vec<_> = track
+                .notes
+                .iter()
+                .zip(sources)
+                .map(|(n, source)| {
+                    let line = match source.pattern {
+                        Some(id) => lines.patterns.get(&id).copied(),
+                        None => lines.items.get(source.item).copied(),
+                    };
+                    serde_json::json!([
+                        n.pitch,
+                        n.onset.ticks(),
+                        n.dur.ticks(),
+                        n.vel,
+                        source.item,
+                        line.unwrap_or(0),
+                        n.strokes,
+                        n.stroke_mask,
+                    ])
+                })
+                .collect();
+            let lanes: std::collections::BTreeMap<u8, String> = track
+                .notes
+                .iter()
+                .filter(|_| track.is_drums)
+                .map(|n| (n.pitch, drums::lane_label(n.pitch)))
+                .collect();
+            serde_json::json!({
+                "lanes": lanes,
+                "name": track.name,
+                "program": track.program,
+                "programName": gm::program_name(track.program),
+                "drums": track.is_drums,
+                "channel": channel,
+                "notes": notes,
+            })
+        })
+        .collect();
+
+    let items: Vec<_> = document
+        .timeline
+        .iter()
+        .zip(&trace.items)
+        .zip(&lines.items)
+        .map(|((item, span), line)| {
+            let (label, parts, reps) = match item {
+                TimelineItem::Row(row) => {
+                    let parts = row
+                        .stack
+                        .iter()
+                        .map(|&at| {
+                            serde_json::json!({
+                                "label": document.label(at),
+                                "line": lines.patterns.get(&at.id),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    (row.label.clone(), parts, row.reps)
+                }
+                TimelineItem::Direct(d) => (
+                    Some(format!("b{}", d.bar)),
+                    vec![serde_json::json!({
+                        "label": document.instruments[d.track].name,
+                        "line": line,
+                    })],
+                    1,
+                ),
+            };
+            serde_json::json!({
+                "label": label,
+                "parts": parts,
+                "reps": reps,
+                "line": line,
+                "startBar": span.start_bar,
+                "bars": span.bars,
+                "unit": span.unit,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "ok": true,
+        "warnings": warnings,
+        "bars": song.n_bars,
+        "bpm": song.bpm,
+        "meter": [song.meter.0, song.meter.1],
+        "ticksPerBeat": grid::TICKS_PER_BEAT,
+        "noteCount": song.tracks.iter().map(|t| t.notes.len()).sum::<usize>(),
+        "barTicks": bar_ticks,
+        "tracks": tracks,
+        "items": items,
+    })
+    .to_string()
 }
 
 /// Render leadsheet text to a standard MIDI file. Throws the same JSON

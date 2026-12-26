@@ -177,6 +177,25 @@ fn push_automation(
     }
 }
 
+/// The MIDI channel [`render`] gives each track, in track order.
+pub fn channels(q: &QSong) -> Vec<u8> {
+    let mut next_melodic_channel = 0u8;
+    q.tracks
+        .iter()
+        .map(|track| {
+            if track.is_drums {
+                9
+            } else {
+                // 15 usable melodic channels: skip GM percussion (9) on
+                // every lap of the wrap, not just the first.
+                let c = next_melodic_channel % 15;
+                next_melodic_channel += 1;
+                if c >= 9 { c + 1 } else { c }
+            }
+        })
+        .collect()
+}
+
 pub fn render(q: &QSong) -> Vec<u8> {
     let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(u15::new(PPQ))));
 
@@ -218,17 +237,7 @@ pub fn render(q: &QSong) -> Vec<u8> {
     });
     smf.tracks.push(conductor);
 
-    let mut next_melodic_channel = 0u8;
-    for track in &q.tracks {
-        let channel = if track.is_drums {
-            9
-        } else {
-            // 15 usable melodic channels: skip GM percussion (9) on every
-            // lap of the wrap, not just the first.
-            let c = next_melodic_channel % 15;
-            next_melodic_channel += 1;
-            if c >= 9 { c + 1 } else { c }
-        };
+    for (track, channel) in q.tracks.iter().zip(channels(q)) {
         let channel = u4::new(channel);
 
         // (tick, on_after_off ordering key, message). The u32 ticks and
