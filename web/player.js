@@ -131,4 +131,8 @@ export class Player {
   stopNotes() {
     this.synth?.stopAll?.();
   }
+  // Mixer mute/solo. A system parameter, so it survives reloads and seeks.
+  setMuted(channel, muted) {
+    this.synth?.midiChannels[channel]?.setSystemParameter("isMuted", muted);
+  }
 }
