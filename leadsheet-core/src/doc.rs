@@ -688,6 +688,12 @@ impl Document {
     /// are already valid with line-accurate diagnostics and pay a
     /// negligible re-check.
     pub fn resolve(&self) -> Result<QSong, Error> {
+        Ok(self.resolve_traced()?.0)
+    }
+
+    /// [`Document::resolve`] that also says which item and pattern wrote
+    /// each note, and which bars each timeline item covers.
+    pub fn resolve_traced(&self) -> Result<(QSong, Trace), Error> {
         self.validate()?;
         let bar_meters = build_bar_meters(&self.header, &self.patterns, &self.timeline)?;
         // Bar start ticks: starts[i] opens bar i, starts[len] ends the song.
@@ -716,6 +722,10 @@ impl Document {
                 .collect(),
             open_ties: HashMap::new(),
         };
+        let mut trace = Trace {
+            notes: vec![Vec::new(); self.instruments.len()],
+            items: Vec::with_capacity(self.timeline.len()),
+        };
 
         // Drum-variant lane inheritance resolves once, in source order
         // (bases are defined before their variants).
@@ -728,13 +738,14 @@ impl Document {
         }
 
         let mut next_bar = 0u32;
-        for item in &self.timeline {
+        for (index, item) in self.timeline.iter().enumerate() {
             match item {
                 TimelineItem::Row(row) => {
                     let mut unit = 1;
                     for &at in &row.stack {
                         unit = unit.max(at.length(self.pattern(at.id).unwrap()).map_err(doc_err)?);
                     }
+                    trace.items.push(ItemSpan { start_bar: next_bar, bars: unit * row.reps, unit });
                     for _ in 0..row.reps {
                         for offset in 0..unit {
                             for &at in &row.stack {
@@ -762,6 +773,7 @@ impl Document {
                                             cursor += tok.dur();
                                         }
                                     }
+                                    trace.record(&b, p.track, index, Some(p.id));
                                     continue;
                                 }
                                 b.apply_body(
@@ -777,6 +789,7 @@ impl Document {
                                 if bar_in_body == 0 {
                                     b.place_autos(p.track, &p.autos, &self.binds, bar_start)?;
                                 }
+                                trace.record(&b, p.track, index, Some(p.id));
                             }
                         }
                         next_bar += unit;
@@ -788,6 +801,7 @@ impl Document {
                         _ => None,
                     };
                     let n = item.body.n_bars();
+                    trace.items.push(ItemSpan { start_bar: item.bar - 1, bars: n, unit: n });
                     for offset in 0..n {
                         let (bar_start, blen, bcpb) = geometry(item.bar - 1 + offset);
                         b.apply_body(
@@ -803,16 +817,19 @@ impl Document {
                         if offset == 0 {
                             b.place_autos(item.track, &item.autos, &self.binds, bar_start)?;
                         }
+                        trace.record(&b, item.track, index, None);
                     }
                 }
             }
         }
 
-        for t in &mut b.tracks {
-            t.notes.sort_by(|a, x| a.onset.cmp(&x.onset).then(a.pitch.cmp(&x.pitch)));
+        for (t, sources) in b.tracks.iter_mut().zip(&mut trace.notes) {
+            let mut zipped: Vec<_> = t.notes.drain(..).zip(sources.drain(..)).collect();
+            zipped.sort_by(|(a, _), (x, _)| a.onset.cmp(&x.onset).then(a.pitch.cmp(&x.pitch)));
+            (t.notes, *sources) = zipped.into_iter().unzip();
         }
         let uniform = bar_meters.iter().all(|m| *m == self.header.meter);
-        Ok(QSong {
+        let song = QSong {
             name: self.header.name.clone(),
             bpm: self.header.bpm,
             meter: self.header.meter,
@@ -821,8 +838,43 @@ impl Document {
             swing: self.header.swing,
             n_bars: bar_meters.len() as u32,
             tracks: b.tracks,
-        })
+        };
+        Ok((song, trace))
     }
+}
+
+/// Provenance of a resolved song ([`Document::resolve_traced`]).
+#[derive(Debug, Clone)]
+pub struct Trace {
+    /// Parallel to `QSong::tracks[i].notes`. A tied note belongs to
+    /// whatever struck it.
+    pub notes: Vec<Vec<NoteSource>>,
+    /// Parallel to [`Document::timeline`].
+    pub items: Vec<ItemSpan>,
+}
+
+impl Trace {
+    fn record(&mut self, b: &Builder, track: usize, item: usize, pattern: Option<usize>) {
+        let placed = b.tracks[track].notes.len();
+        self.notes[track].resize(placed, NoteSource { item, pattern });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteSource {
+    /// Index into [`Document::timeline`].
+    pub item: usize,
+    /// The pattern that wrote it; `None` for a direct bar.
+    pub pattern: Option<usize>,
+}
+
+/// The bars one timeline item covers (0-based start).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemSpan {
+    pub start_bar: u32,
+    pub bars: u32,
+    /// Bars per repeat of a row (`bars` for a direct).
+    pub unit: u32,
 }
 
 fn label_in(patterns: &[PatternDef], id: usize) -> String {

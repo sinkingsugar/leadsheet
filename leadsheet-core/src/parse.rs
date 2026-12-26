@@ -1031,22 +1031,45 @@ pub fn parse_document(text: &str) -> Result<Document, Error> {
     parse_inner(text, None)
 }
 
+/// Where a parsed [`Document`]'s constructs sit in the text (1-based
+/// lines), for hosts that link sound back to source.
+#[derive(Debug, Default)]
+pub struct SourceLines {
+    /// Pattern id → the line its definition opens on.
+    pub patterns: HashMap<usize, usize>,
+    /// One per [`Document::timeline`] item: the row or direct bar line.
+    pub items: Vec<usize>,
+}
+
+/// [`check`] that keeps the document and where everything in it came from.
+pub fn parse_traced(text: &str) -> Result<(Document, Vec<Diagnostic>, SourceLines), Error> {
+    let mut warnings = Vec::new();
+    let mut lines = SourceLines::default();
+    let doc = parse_inner(text, Some((&mut warnings, &mut lines)))?;
+    Ok((doc, warnings, lines))
+}
+
 /// Resolve as for `parse`, reporting unused definitions in source order.
 /// Count references during parsing: direct melodic kin isn't retained in the AST.
 pub fn check(text: &str) -> Result<(QSong, Vec<Diagnostic>), Error> {
     let mut warnings = Vec::new();
-    let doc = parse_inner(text, Some(&mut warnings))?;
+    let mut lines = SourceLines::default();
+    let doc = parse_inner(text, Some((&mut warnings, &mut lines)))?;
     Ok((doc.resolve()?, warnings))
 }
 
-fn parse_inner(text: &str, warnings: Option<&mut Vec<Diagnostic>>) -> Result<Document, Error> {
+fn parse_inner(
+    text: &str,
+    report: Option<(&mut Vec<Diagnostic>, &mut SourceLines)>,
+) -> Result<Document, Error> {
     let mut header: Option<Header> = None;
     let mut instruments: Vec<Instrument> = Vec::new();
     let mut track_index: HashMap<String, usize> = HashMap::new();
     let mut binds: Vec<Bind> = Vec::new();
     let mut patterns: Vec<PatternDef> = Vec::new();
     let mut symbols = Symbols::new(text);
-    symbols.lint = warnings.as_ref().map(|_| PatternLint::default());
+    symbols.lint = report.as_ref().map(|_| PatternLint::default());
+    let mut item_lines: Vec<usize> = Vec::new();
     let mut timeline: Vec<TimelineItem> = Vec::new();
     let mut pending: Option<DrumBlock> = None;
     let mut last_def: Option<AutoDef> = None; // where the next @ lane attaches
@@ -1194,6 +1217,7 @@ fn parse_inner(text: &str, warnings: Option<&mut Vec<Diagnostic>>) -> Result<Doc
                 bar_cap(header.as_ref()),
             )
             .map_err(|r| diag(opened, text.lines().nth(opened - 1).unwrap_or_default(), r))?;
+            item_lines.resize(timeline.len(), opened);
             last_def = Some(if was_direct {
                 AutoDef::Direct(timeline.len() - 1)
             } else {
@@ -1305,6 +1329,7 @@ fn parse_inner(text: &str, warnings: Option<&mut Vec<Diagnostic>>) -> Result<Doc
                 .hint(TICK_CAP_HINT)));
             }
             next_bar += reps * unit;
+            item_lines.push(lineno);
             timeline.push(TimelineItem::Row(Row {
                 label,
                 stack: ids,
@@ -1449,6 +1474,7 @@ fn parse_inner(text: &str, warnings: Option<&mut Vec<Diagnostic>>) -> Result<Doc
                     .hint(TICK_CAP_HINT)
                     .at(head)));
                 }
+                item_lines.push(lineno);
                 timeline.push(TimelineItem::Direct(DirectItem {
                     bar,
                     track: ti,
@@ -1477,6 +1503,7 @@ fn parse_inner(text: &str, warnings: Option<&mut Vec<Diagnostic>>) -> Result<Doc
         let opened = block.line;
         flush_block(block, &mut patterns, &mut symbols, &mut timeline, bar_cap(Some(&header)))
             .map_err(|r| diag(opened, text.lines().nth(opened - 1).unwrap_or_default(), r))?;
+        item_lines.resize(timeline.len(), opened);
     }
     let doc = Document {
         header,
@@ -1493,7 +1520,10 @@ fn parse_inner(text: &str, warnings: Option<&mut Vec<Diagnostic>>) -> Result<Doc
     // shared with validate()/resolve(), so a parsed Document keeps the
     // "resolves without error" promise.
     crate::doc::check_bar_meters(&doc)?;
-    if let (Some(out), Some(lint)) = (warnings, symbols.lint) {
+    if let (Some((out, lines)), Some(lint)) = (report, symbols.lint) {
+        lines.items = item_lines;
+        lines.patterns =
+            doc.patterns.iter().zip(&lint.locations).map(|(p, at)| (p.id, at.0)).collect();
         debug_assert_eq!(doc.patterns.len(), lint.locations.len());
         for (pat, (line, col)) in doc.patterns.iter().zip(lint.locations) {
             if !lint.used.contains(&pat.id) {
